@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>雨夜追星猫 · Star-Chasing Cat</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #07081a; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; }
+  canvas {
+    display: block;
+    width: min(100vw, 56.25vh);
+    height: min(100vh, 177.78vw);
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    touch-action: none;
+    background: #0d1030;
+  }
+</style>
+</head>
+<body>
+<canvas id="stage" width="540" height="960"></canvas>
+<script>
+'use strict';
+/*
+ * 雨夜追星猫 · Star-Chasing Cat — rewritten from scratch (post-race session)
+ * Made from ONE prompt:
+ *   "A cat chases falling stars across rainy rooftops at night, pixel art."
+ * Move: Arrow keys / A D / drag. Catch stars +10, golden comet +50.
+ * Miss 3 stars and the night ends. R to restart. M to mute.
+ */
+
+const stage = document.getElementById('stage');
+const paint = stage.getContext('2d');
+paint.imageSmoothingEnabled = false;
+
+const VW = 540, VH = 960;          // logical playfield
+const ROOF_TOP = 860;              // roof surface the cat sits on
+const STREET = 900;                // ground line where a missed star lands
+const CAT_Y = ROOF_TOP - 42;       // cat anchor (top of the cat sprite)
+const PROMPT_LINE = 'A cat chases falling stars across rainy rooftops at night, pixel art.';
+
+/* ================= sound: small WebAudio synth, no assets ================= */
+let audioCtx = null, soundOff = false;
+
+function ensureAudio() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+    catch (e) { audioCtx = null; }
+  }
+  if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+  return audioCtx;
+}
+
+function blip(from, to, len, wave, gain, when) {
+  if (soundOff) return;
+  const a = ensureAudio(); if (!a) return;
+  const t0 = a.currentTime + (when || 0);
+  const osc = a.createOscillator(), amp = a.createGain();
+  osc.type = wave || 'square';
+  osc.frequency.setValueAtTime(from, t0);
+  if (to && to !== from) osc.frequency.exponentialRampToValueAtTime(Math.max(1, to), t0 + len);
+  amp.gain.setValueAtTime(gain || 0.06, t0);
+  amp.gain.exponentialRampToValueAtTime(0.0001, t0 + len);
+  osc.connect(amp); amp.connect(a.destination);
+  osc.start(t0); osc.stop(t0 + len + 0.02);
+}
+
+const jingle = {
+  star()   { blip(880, 1320, 0.12, 'sine', 0.09); blip(1760, 1760, 0.08, 'sine', 0.04, 0.05); },
+  comet()  { [523, 659, 784, 1047].forEach((f, i) => blip(f, f, 0.14, 'triangle', 0.09, i * 0.07)); },
+  drop()   { blip(160, 60, 0.25, 'sawtooth', 0.07); },
+  finish() { [392, 330, 262, 196].forEach((f, i) => blip(f, f, 0.22, 'triangle', 0.09, i * 0.16)); },
+  begin()  { blip(523, 784, 0.12, 'square', 0.05); blip(784, 1047, 0.12, 'square', 0.05, 0.09); }
+};
+
+/* ================= game state ================= */
+const G = {
+  screen: 'title',          // 'title' | 'play' | 'over'
+  score: 0,
+  best: 0,
+  lives: 3,
+  elapsed: 0,               // seconds since this run started
+  nextSpawnIn: 0,           // countdown to the next falling star
+  flashLeft: 0,             // lightning flash still visible
+  flashIn: 5,               // countdown to the next lightning
+  tremble: 0,               // screen shake timer
+  cat: { x: VW / 2, y: CAT_Y, w: 60, h: 42, facing: 1, walking: false, stride: 0 },
+  stars: [],                // falling {x, y, vy, drift, driftAmp, kind, rot, dead}
+  sparks: [],               // burst particles
+  labels: [],               // floating "+10" / "+50"
+  drops: [],                // rain
+  puffs: []                 // drifting clouds
+};
+try { G.best = parseInt(localStorage.getItem('starcat_best') || '0', 10) || 0; } catch (e) {}
+
+const held = {};            // keys currently down
+let dragX = null;           // pointer x in logical coords, or null
+
+function freshRun() {
+  G.score = 0; G.lives = 3; G.elapsed = 0; G.nextSpawnIn = 0;
+  G.stars = []; G.sparks = []; G.labels = [];
+  G.cat.x = VW / 2; G.cat.facing = 1;
+}
+function beginPlay() { freshRun(); G.screen = 'play'; jingle.begin(); }
+function endPlay() {
+  G.screen = 'over';
+  if (G.score > G.best) {
+    G.best = G.score;
+    try { localStorage.setItem('starcat_best', String(G.best)); } catch (e) {}
+  }
+  jingle.finish();
+}
+
+/* ================= world dressing ================= */
+function seedSky() {
+  for (let i = 0; i < 70; i++) {
+    G.drops.push({
+      x: Math.random() * VW, y: Math.random() * VH,
+      fall: 420 + Math.random() * 260,
+      len: 10 + Math.random() * 12
+    });
+  }
+  for (let i = 0; i < 4; i++) {
+    G.puffs.push({
+      x: Math.random() * VW, y: 60 + Math.random() * 120,
+      size: 0.7 + Math.random() * 0.8,
+      drift: 6 + Math.random() * 8
+    });
+  }
+}
+seedSky();
+
+function dropStar() {
+  const isComet = Math.random() < 0.08;
+  G.stars.push({
+    x: 30 + Math.random() * (VW - 60),
+    y: -20,
+    vy: (95 + G.elapsed * 2.2 + Math.random() * 40) * (isComet ? 1.5 : 1),
+    drift: Math.random() * Math.PI * 2,
+    driftAmp: 12 + Math.random() * 22,
+    kind: isComet ? 'comet' : 'star',
+    rot: Math.random() * Math.PI
+  });
+}
+
+function sparkle(x, y, color, count) {
+  for (let i = 0; i < (count || 10); i++) {
+    const ang = Math.random() * Math.PI * 2, spd = 40 + Math.random() * 120;
+    G.sparks.push({
+      x, y,
+      vx: Math.cos(ang) * spd, vy: Math.sin(ang) * spd - 40,
+      ttl: 0.5 + Math.random() * 0.3,
+      color
+    });
+  }
+}
+
+/* ================= simulation ================= */
+function tick(dt) {
+  G.elapsed += dt;
+  const kitty = G.cat;
+
+  for (const d of G.drops) {
+    d.y += d.fall * dt; d.x -= d.fall * 0.18 * dt;
+    if (d.y > VH) { d.y = -20; d.x = Math.random() * (VW + 60); }
+  }
+  for (const c of G.puffs) { c.x += c.drift * dt; if (c.x > VW + 120) c.x = -120; }
+
+  G.flashIn -= dt;
+  if (G.flashIn <= 0) { G.flashIn = 7 + Math.random() * 6; G.flashLeft = 0.12; }
+  if (G.flashLeft > 0) G.flashLeft -= dt;
+  if (G.tremble > 0) G.tremble -= dt;
+
+  // particles always settle, even off the play screen
+  stepSparks(dt);
+  if (G.screen !== 'play') return;
+
+  // --- cat movement ---
+  let dir = 0;
+  if (held.ArrowLeft || held.KeyA) dir -= 1;
+  if (held.ArrowRight || held.KeyD) dir += 1;
+  if (dragX !== null) {
+    const gap = dragX - kitty.x;
+    if (Math.abs(gap) > 8) dir = gap > 0 ? 1 : -1;
+  }
+  kitty.walking = dir !== 0;
+  if (dir !== 0) {
+    kitty.facing = dir;
+    kitty.x += dir * 330 * dt;
+    kitty.stride += dt * 10;
+  }
+  kitty.x = Math.max(34, Math.min(VW - 34, kitty.x));
+
+  // --- spawn cadence quickens as the night goes on ---
+  G.nextSpawnIn -= dt;
+  if (G.nextSpawnIn <= 0) {
+    dropStar();
+    G.nextSpawnIn = Math.max(0.42, 1.05 - G.elapsed * 0.008);
+  }
+
+  // --- falling stars: catch or miss ---
+  for (const s of G.stars) {
+    s.y += s.vy * dt;
+    s.drift += dt * 2;
+    s.x += Math.sin(s.drift) * s.driftAmp * dt;
+    if (s.y > kitty.y - 10 && s.y < kitty.y + kitty.h + 14 && Math.abs(s.x - kitty.x) < 46) {
+      s.dead = true;
+      if (s.kind === 'comet') {
+        G.score += 50;
+        G.labels.push({ x: s.x, y: s.y, text: '+50', color: '#ffd94a', ttl: 0.9 });
+        sparkle(s.x, s.y, '#ffd94a', 18); jingle.comet();
+      } else {
+        G.score += 10;
+        G.labels.push({ x: s.x, y: s.y, text: '+10', color: '#fff3b0', ttl: 0.8 });
+        sparkle(s.x, s.y, '#ffe98a', 10); jingle.star();
+      }
+      continue;
+    }
+    if (s.y > STREET + 10) {
+      s.dead = true;
+      G.lives -= 1;
+      G.tremble = 0.25;
+      sparkle(s.x, STREET, '#7fa8d8', 8);
+      jingle.drop();
+      if (G.lives <= 0) endPlay();
+    }
+  }
+  G.stars = G.stars.filter(s => !s.dead);
+
+  for (const l of G.labels) { l.y -= 40 * dt; l.ttl -= dt; }
+  G.labels = G.labels.filter(l => l.ttl > 0);
+}
+
+function stepSparks(dt) {
+  for (const p of G.sparks) { p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 160 * dt; p.ttl -= dt; }
+  G.sparks = G.sparks.filter(p => p.ttl > 0);
+}
+
+/* ================= painting ================= */
+function block(x, y, w, h, color) {
+  paint.fillStyle = color;
+  paint.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
+}
+
+function drawSparkleStar(x, y, r, color, rot) {
+  paint.save();
+  paint.translate(x, y); paint.rotate(rot || 0);
+  paint.fillStyle = color;
+  paint.fillRect(-2, -r, 4, r * 2);
+  paint.fillRect(-r, -2, r * 2, 4);
+  paint.fillRect(-r * 0.45, -r * 0.45, r * 0.9, r * 0.9);
+  paint.restore();
+}
+
+function drawHeart(x, y, size, lit) {
+  const unit = size / 7;
+  const rows = ['0110110', '1111111', '1111111', '0111110', '0011100', '0001000'];
+  for (let r = 0; r < rows.length; r++) {
+    for (let c = 0; c < 7; c++) {
+      if (rows[r][c] !== '1') continue;
+      paint.fillStyle = (lit || c < 4) && lit !== false && !(lit === 'half' && c >= 4)
+        ? '#ff5a7a' : '#3a3f66';
+      if (lit === 'half' && c >= 4) paint.fillStyle = '#3a3f66';
+      paint.fillRect(Math.round(x + c * unit), Math.round(y + r * unit), Math.ceil(unit), Math.ceil(unit));
+    }
+  }
+}
+
+function drawKitty(x, y, facing, stride, walking) {
+  const bob = walking ? Math.sin(stride) * 2 : Math.sin(G.elapsed * 2) * 1;
+  const ox = Math.round(x - 30), oy = Math.round(y + bob);
+  paint.save();
+  if (facing < 0) { paint.translate(x * 2, 0); paint.scale(-1, 1); }
+  const wag = Math.sin(G.elapsed * 3) * 4;
+  // tail
+  block(ox - 8, oy + 16 + wag * 0.3, 14, 6, '#e08a2e');
+  block(ox - 12, oy + 10 + wag * 0.3, 6, 10, '#e08a2e');
+  // body + paws
+  block(ox, oy + 14, 48, 24, '#f5a742');
+  block(ox, oy + 14, 48, 5, '#e08a2e');
+  block(ox + 2, oy + 34, 12, 6, '#f5a742');
+  block(ox + 34, oy + 34, 12, 6, '#f5a742');
+  // head + ears
+  block(ox + 30, oy - 2, 30, 24, '#f5a742');
+  block(ox + 30, oy - 2, 30, 4, '#e08a2e');
+  block(ox + 32, oy - 12, 9, 11, '#f5a742');
+  block(ox + 48, oy - 12, 9, 11, '#f5a742');
+  block(ox + 34, oy - 9, 5, 6, '#ff8fb0');
+  block(ox + 50, oy - 9, 5, 6, '#ff8fb0');
+  // face
+  block(ox + 52, oy + 7, 5, 5, '#20243d');
+  block(ox + 56, oy + 15, 4, 3, '#ff8fb0');
+  block(ox + 40, oy + 16, 10, 2, '#20243d');
+  // stripes
+  block(ox + 8, oy + 16, 4, 20, '#e08a2e');
+  block(ox + 20, oy + 16, 4, 20, '#e08a2e');
+  paint.restore();
+}
+
+function drawCity() {
+  // far skyline with lit windows
+  paint.fillStyle = '#141a3d';
+  const far = [[0, 700, 70, 200], [80, 730, 60, 170], [150, 690, 90, 210], [250, 720, 55, 180], [315, 700, 80, 200], [405, 735, 60, 165], [475, 710, 65, 190]];
+  for (const b of far) paint.fillRect(b[0], b[1], b[2], VH - b[1]);
+  paint.fillStyle = '#ffe9a8';
+  for (const b of far) for (let i = 0; i < 5; i++) {
+    if ((b[0] + i * 13) % 3 === 0) paint.fillRect(b[0] + 8 + i * 13, b[1] + 20 + (i % 3) * 34, 6, 8);
+  }
+  // near skyline
+  paint.fillStyle = '#1d2447';
+  const near = [[0, 780, 110, 120], [130, 800, 90, 100], [240, 775, 120, 125], [380, 795, 80, 105], [470, 780, 70, 120]];
+  for (const b of near) paint.fillRect(b[0], b[1], b[2], VH - b[1]);
+  // the roof itself
+  block(0, ROOF_TOP, VW, VH - ROOF_TOP, '#3a2b3f');
+  block(0, ROOF_TOP, VW, 10, '#54384a');
+  for (let x = 0; x < VW; x += 36) block(x, ROOF_TOP + 10, 3, VH - ROOF_TOP - 10, '#2c2133');
+  for (let x = 18; x < VW; x += 36) block(x, ROOF_TOP + 34, 3, VH - ROOF_TOP - 34, '#2c2133');
+  // chimney + antenna
+  block(56, ROOF_TOP - 64, 34, 64, '#2c2133');
+  block(50, ROOF_TOP - 72, 46, 10, '#54384a');
+  block(470, ROOF_TOP - 96, 5, 96, '#20243d');
+  block(462, ROOF_TOP - 96, 21, 5, '#ff5a7a');
+  // puddle glints
+  paint.fillStyle = 'rgba(127,168,216,0.35)';
+  paint.fillRect(150, ROOF_TOP + 26, 60, 5);
+  paint.fillRect(330, ROOF_TOP + 52, 80, 5);
+}
+
+function frame() {
+  paint.save();
+  if (G.tremble > 0) paint.translate((Math.random() - 0.5) * 10, (Math.random() - 0.5) * 8);
+
+  // night sky, five bands getting lighter toward the roof
+  const bands = ['#0b0e2a', '#101536', '#141a3d', '#182050', '#1b2a52'];
+  for (let i = 0; i < 5; i++) block(0, i * (ROOF_TOP / 5), VW, ROOF_TOP / 5 + 1, bands[i]);
+
+  // moon with craters and glow
+  block(430, 66, 64, 64, '#ffe9a8');
+  block(446, 82, 12, 12, '#f5d67a');
+  block(466, 102, 9, 9, '#f5d67a');
+  block(438, 108, 7, 7, '#f5d67a');
+  block(424, 60, 76, 6, 'rgba(255,233,168,0.25)');
+  block(424, 130, 76, 6, 'rgba(255,233,168,0.25)');
+
+  // twinkling sky stars
+  for (let i = 0; i < 40; i++) {
+    const sx = (i * 137) % VW, sy = (i * 89) % 420;
+    const tw = 0.5 + 0.5 * Math.sin(G.elapsed * 2 + i);
+    paint.fillStyle = 'rgba(255,255,255,' + (0.25 + tw * 0.6).toFixed(2) + ')';
+    paint.fillRect(sx, sy, tw > 0.7 ? 4 : 3, tw > 0.7 ? 4 : 3);
+  }
+
+  // clouds
+  paint.fillStyle = '#232a55';
+  for (const c of G.puffs) {
+    const x = Math.round(c.x), y = Math.round(c.y), s = c.size;
+    paint.fillRect(x, y, 90 * s, 18);
+    paint.fillRect(x + 14, y - 10, 56 * s, 14);
+    paint.fillRect(x + 30, y - 20, 30 * s, 12);
+  }
+
+  drawCity();
+
+  // falling stars
+  for (const s of G.stars) {
+    if (s.kind === 'comet') {
+      paint.fillStyle = 'rgba(255,217,74,0.5)';
+      paint.fillRect(Math.round(s.x) - 26, Math.round(s.y) - 2, 26, 4);
+      drawSparkleStar(s.x, s.y, 13, '#ffd94a', s.rot);
+      drawSparkleStar(s.x, s.y, 7, '#fff3b0', -s.rot);
+    } else {
+      drawSparkleStar(s.x, s.y, 9, '#ffe98a', s.rot);
+      drawSparkleStar(s.x, s.y, 4, '#ffffff', -s.rot);
+    }
+  }
+
+  // burst particles
+  for (const p of G.sparks) {
+    paint.globalAlpha = Math.max(0, p.ttl * 2);
+    block(p.x - 2, p.y - 2, 5, 5, p.color);
+  }
+  paint.globalAlpha = 1;
+
+  // the cat is always on screen, even on the title
+  drawKitty(G.cat.x, G.cat.y, G.cat.facing, G.cat.stride, G.cat.walking);
+
+  // rain
+  paint.fillStyle = 'rgba(127,168,216,0.5)';
+  for (const d of G.drops) paint.fillRect(Math.round(d.x), Math.round(d.y), 2, d.len);
+
+  // lightning
+  if (G.flashLeft > 0) {
+    paint.fillStyle = 'rgba(220,230,255,' + (G.flashLeft * 2.2).toFixed(2) + ')';
+    paint.fillRect(0, 0, VW, VH);
+  }
+
+  // floating score labels
+  paint.font = 'bold 22px monospace';
+  paint.textAlign = 'center';
+  for (const l of G.labels) {
+    paint.globalAlpha = Math.max(0, l.ttl);
+    paint.fillStyle = '#20243d';
+    paint.fillText(l.text, l.x + 2, l.y + 2);
+    paint.fillStyle = l.color;
+    paint.fillText(l.text, l.x, l.y);
+  }
+  paint.globalAlpha = 1;
+  paint.restore();
+
+  drawHud();
+  if (G.screen === 'title') drawTitle();
+  if (G.screen === 'over') drawOver();
+}
+
+function drawHud() {
+  paint.fillStyle = 'rgba(7,8,26,0.55)';
+  paint.fillRect(0, 0, VW, 64);
+  paint.textAlign = 'left';
+  paint.font = 'bold 20px monospace';
+  paint.fillStyle = '#ffffff';
+  paint.fillText('SCORE ' + G.score, 16, 30);
+  paint.fillStyle = '#ffd94a';
+  paint.fillText('BEST ' + G.best, 16, 54);
+  for (let i = 0; i < 3; i++) drawHeart(VW - 120 + i * 36, 16, 28, G.lives > i);
+  paint.font = 'bold 16px monospace';
+  paint.fillStyle = soundOff ? '#ff8fb0' : '#8fa3d8';
+  paint.textAlign = 'right';
+  paint.fillText(soundOff ? 'M · SOUND OFF' : 'M · SOUND ON', VW - 16, 54);
+  paint.textAlign = 'left';
+}
+
+function card(x, y, w, h) {
+  paint.fillStyle = 'rgba(7,8,26,0.82)';
+  paint.fillRect(x, y, w, h);
+  paint.fillStyle = '#ffd94a';
+  paint.fillRect(x, y, w, 5);
+  paint.fillRect(x, y + h - 5, w, 5);
+  paint.fillRect(x, y, 5, h);
+  paint.fillRect(x + w - 5, y, 5, h);
+}
+
+function drawTitle() {
+  card(40, 200, VW - 80, 420);
+  paint.textAlign = 'center';
+  paint.fillStyle = '#ffd94a';
+  paint.font = 'bold 44px monospace';
+  paint.fillText('雨夜追星猫', VW / 2, 268);
+  paint.fillStyle = '#ffffff';
+  paint.font = 'bold 22px monospace';
+  paint.fillText('STAR-CHASING CAT', VW / 2, 306);
+  paint.fillStyle = '#8fa3d8';
+  paint.font = '16px monospace';
+  paint.fillText('One prompt made this game:', VW / 2, 348);
+  paint.fillStyle = '#fff3b0';
+  paint.font = 'italic 15px monospace';
+  paint.fillText('"A cat chases falling stars', VW / 2, 378);
+  paint.fillText('across rainy rooftops at night,', VW / 2, 400);
+  paint.fillText('pixel art."', VW / 2, 422);
+  paint.fillStyle = '#ffffff';
+  paint.font = 'bold 19px monospace';
+  paint.fillText('← → move · catch stars +10', VW / 2, 474);
+  paint.fillText('golden comet +50 · miss 3 = over', VW / 2, 504);
+  paint.fillStyle = '#ffd94a';
+  paint.font = 'bold 24px monospace';
+  if (Math.sin(G.elapsed * 4) > -0.2) {
+    paint.fillText(G.best > 0 ? '▶ TAP OR SPACE · BEST ' + G.best : '▶ TAP OR PRESS SPACE', VW / 2, 566);
+  }
+  paint.fillStyle = '#8fa3d8';
+  paint.font = '15px monospace';
+  paint.fillText('made for make.fun', VW / 2, 598);
+  paint.textAlign = 'left';
+}
+
+function drawOver() {
+  card(60, 300, VW - 120, 300);
+  paint.textAlign = 'center';
+  paint.fillStyle = '#ff5a7a';
+  paint.font = 'bold 40px monospace';
+  paint.fillText('夜深了…', VW / 2, 372);
+  paint.fillStyle = '#ffffff';
+  paint.font = 'bold 24px monospace';
+  paint.fillText('SCORE  ' + G.score, VW / 2, 424);
+  paint.fillStyle = '#ffd94a';
+  paint.fillText('BEST  ' + G.best, VW / 2, 458);
+  paint.fillStyle = '#ffffff';
+  paint.font = 'bold 20px monospace';
+  if (Math.sin(G.elapsed * 4) > -0.2) paint.fillText('▶ R / TAP — 再追一次', VW / 2, 516);
+  paint.fillStyle = '#8fa3d8';
+  paint.font = '15px monospace';
+  paint.fillText('the cat will chase again tomorrow night', VW / 2, 556);
+  paint.textAlign = 'left';
+}
+
+/* ================= input ================= */
+function tapToPlay() {
+  ensureAudio();
+  if (G.screen === 'title' || G.screen === 'over') beginPlay();
+}
+
+window.addEventListener('keydown', (e) => {
+  held[e.code] = true;
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); tapToPlay(); }
+  if (e.code === 'KeyR' && G.screen === 'over') beginPlay();
+  if (e.code === 'KeyM') soundOff = !soundOff;
+  if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.code)) e.preventDefault();
+});
+window.addEventListener('keyup', (e) => { held[e.code] = false; });
+
+function pointerToLogical(e) {
+  const r = stage.getBoundingClientRect();
+  const cx = e.touches ? e.touches[0].clientX : e.clientX;
+  return (cx - r.left) * (VW / r.width);
+}
+stage.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  ensureAudio();
+  if (G.screen !== 'play') { tapToPlay(); return; }
+  dragX = pointerToLogical(e);
+});
+stage.addEventListener('pointermove', (e) => { if (dragX !== null) dragX = pointerToLogical(e); });
+stage.addEventListener('pointerup', () => { dragX = null; });
+stage.addEventListener('pointercancel', () => { dragX = null; });
+
+/* ================= main loop ================= */
+let prev = performance.now();
+function loop(now) {
+  const dt = Math.min(0.05, (now - prev) / 1000);
+  prev = now;
+  tick(dt);
+  frame();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/* test hooks (harmless in production) */
+window.__game = G;
+window.__debug = {
+  start: beginPlay,
+  gameOver: endPlay,
+  spawnStar: dropStar,
+  state: G
+};
+</script>
+</body>
+</html>
